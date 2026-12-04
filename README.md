@@ -44,15 +44,15 @@ flowchart LR
         SFTP["WFM planning exports<br/>SFTP server on EC2"]
     end
     subgraph DBX["Databricks (Unity Catalog)"]
-        B["Bronze<br/>raw, append-only"]
+        B["Bronze<br/>raw, as delivered"]
         S["Silver<br/>cleaned, conformed, SCD2"]
         G["Gold<br/>snowflake schema"]
         D["KYC health dashboard"]
     end
     PG -- "incremental JDBC" --> B
     API -- "paged API pull" --> B
-    S3 -- "Auto Loader" --> B
-    SFTP -- "SFTP pull" --> B
+    S3 -- "external tables" --> B
+    SFTP -- "SFTP pull + Auto Loader" --> B
     B --> S --> G --> D
 ```
 
@@ -60,8 +60,8 @@ flowchart LR
 |---|---|---|---|---|
 | 1 | CaseDesk case management (OLTP) | RDS PostgreSQL | Cases, case types, queues, SLA due dates, assignments, the full status history | Incremental JDBC on `updated_at` |
 | 2 | Activity tracker | API Gateway + Lambda + DynamoDB | Analyst state changes: productive, meeting, training, break, offline | Paged API pull with `updated_since` |
-| 3 | HR and quality drops | S3 | Daily HR roster extract (hires, leavers, team moves), QC results | Auto Loader |
-| 4 | WFM planning tool | SFTP on EC2 | Volume forecasts by case type, analyst schedules, remediation project plans | SFTP pull |
+| 3 | HR and quality drops | S3 | Daily HR roster extract (hires, leavers, team moves), QC results | Unity Catalog external tables |
+| 4 | WFM planning tool | SFTP on EC2 | Volume forecasts by case type, analyst schedules, remediation project plans | SFTP pull to a volume, then Auto Loader |
 
 ## Data generator
 
@@ -132,7 +132,7 @@ On 2026-11-11 the history (134 days) was published in 4 minutes and checked sour
 
 ## Reading the sources
 
-What the bronze layer works with. Connection details are in SSM Parameter Store under `/supporthub/dev/`; Databricks reads them with the `pipelines` IAM user, whose key is in the `supporthub-dev` secret scope (`aws_access_key_id`, `aws_secret_access_key`). `databricks/notebooks/01_source_connectivity_test.py` shows each connection.
+What the bronze layer works with. Connection details are in SSM Parameter Store under `/supporthub/dev/`; Databricks reads them with the `pipelines` IAM user, whose key is in the `supporthub-dev` secret scope (`aws_access_key_id`, `aws_secret_access_key`). `databricks/notebooks/source_connectivity_test/01_source_connectivity_test.py` shows each connection.
 
 | Source | Where | Login | New data appears |
 |---|---|---|---|
@@ -143,6 +143,36 @@ What the bronze layer works with. Connection details are in SSM Parameter Store 
 
 The shared RDS instance and SFTP server run 06:00 to 08:00 UTC. Outside that window, start them with `make sources-up` (or `rds:StartDBInstance` / `ec2:StartInstances`, which the `pipelines` user may call).
 
+## Databricks foundation
+
+Everything lives in the `workspace` catalog (Databricks Free Edition, serverless compute).
+
+| Object | Name | Purpose |
+|---|---|---|
+| Schemas | `bronze`, `silver`, `gold` | One per medallion layer |
+| Secret scope | `supporthub-dev` | Key of the `pipelines` IAM user (`aws_access_key_id`, `aws_secret_access_key`) |
+| Secret scope | `aws-sftp` | SFTP host, user name and private key |
+| Storage credential | `s3_access_role` | IAM role that Unity Catalog assumes, with an External ID |
+| External location | `supporthub_sources` | The S3 `sources` bucket, read-only |
+| Volume | `default.aws_sftp` | WFM files copied from the SFTP server |
+| Volume | `bronze._checkpoints` | Auto Loader checkpoints, one folder per table |
+
+## Bronze
+
+Bronze keeps the data as the sources deliver it: source column names, string types where the source sends text, and audit columns (`_ingested_at`, `_source` or `_source_file`). Cleaning, typing and history belong to silver. The notebooks are in `databricks/notebooks/`; each job runs daily at 07:00 UTC, after the 06:15 publisher run and inside the servers' run window, with a 60-minute timeout and one retry.
+
+| Source | Bronze tables | How they load | Job |
+|---|---|---|---|
+| CaseDesk | `casedesk_case_types`, `casedesk_queues`, `casedesk_users`, `casedesk_remediation_projects`, `casedesk_cases`, `casedesk_case_events` | JDBC. First run a full load; then rows changed since the table's latest `updated_at` (`recorded_at` for events), merged on the primary key. Events are insert-only | `casedesk_ingestion_to_tables` |
+| Activity tracker | `activity_segments` | Paged API pull. First run pages through everything; then `updated_since` the latest `updated_at` in the table, keeping the newest version per segment and merging on `segment_id` | `API_connection_and_ingestion` |
+| HR and QC | `hr_roster_ext`, `qc_results_ext` | External tables over the `sources` bucket; new files are read at query time, so no job is needed | none |
+| WFM exports | `wfm_forecasts`, `wfm_schedules`, `wfm_remediation_plans` | Task 1 copies new files from SFTP into the `aws_sftp` volume; task 2 appends them with Auto Loader (`availableNow`), skipping `*.part` | `daily_WFM_data_pull_SFTP` |
+
+Two choices differ from a strictly append-only bronze:
+
+- CaseDesk and the activity tracker are merged on their keys, so a changed row replaces its earlier version. CaseDesk keeps its full status history in `case_events`; for activity segments only the latest version is kept, which is enough because a segment only ever changes once, when it ends.
+- HR and QC are external tables rather than copies, so bronze has no record of when each file arrived. Each file's path carries its date (`extract_date=`, `date=`).
+
 ## Progress
 
 | Milestone | What it delivers | Status |
@@ -151,8 +181,8 @@ The shared RDS instance and SFTP server run 06:00 to 08:00 UTC. Outside that win
 | M1 Data generator | Seeded simulation of the KYC operation and every source feed, data contracts, tests | Done |
 | M2 AWS sources | Terraform for the four source systems, secrets, IAM | Done |
 | M3 Load the sources | History since 2026-06-30 in every source, then a daily simulator job in Databricks | Done |
-| M4 Databricks foundation | Catalogs, schemas, secret scope | Planned |
-| M5 Bronze | One ingestion job per source, with audit columns and watermarks | Planned |
+| M4 Databricks foundation | Catalogs, schemas, secret scope | Done |
+| M5 Bronze | One ingestion job per source, with audit columns and watermarks | Done |
 | M6 Silver | Case lifecycle, business-day SLA clock, analyst ID mapping, SCD2, quarantine | Planned |
 | M7 Gold | Snowflake model and the measures behind the report | Planned |
 | M8 Orchestration and ops | One end-to-end workflow, alerts, audit table, CI deploys | Planned |

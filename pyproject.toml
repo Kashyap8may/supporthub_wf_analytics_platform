@@ -28,7 +28,11 @@ data_generator = ["sources/*.sql"]
 line-length = 110
 target-version = "py311"
 # SQL notebooks (%sql cells) are not Python, so ruff cannot parse them
-extend-exclude = ["databricks/notebooks/silver_ref_SLA_targets.ipynb"]
+extend-exclude = [
+    "databricks/notebooks/silver_ref_SLA_targets.ipynb",
+    "databricks/notebooks/silver_ref_sites.ipynb",
+    "databricks/notebooks/silver_ref_site_holidays.ipynb",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
